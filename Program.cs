@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -10,11 +9,11 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Meetion Keyboard Battery")]
-[assembly: AssemblyDescription("Live battery indicator for Meetion 2.4GHz Wireless Keyboard")]
-[assembly: AssemblyProduct("Meetion Keyboard Battery")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyTitle("Meetion & MX Battery Tray")]
+[assembly: AssemblyDescription("Live Windows tray battery indicator for Meetion MT-MK12 (2.4GHz HID) and Logitech MX Master 4 (Bluetooth LE)")]
+[assembly: AssemblyProduct("Meetion & MX Battery Tray")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace KeyboardBatteryTray
 {
@@ -26,9 +25,31 @@ namespace KeyboardBatteryTray
         DongleDisconnected
     }
 
+    internal enum MouseConnectionState
+    {
+        Connected,
+        Disconnected,
+        NotFound
+    }
+
+    internal enum TrayIconMode
+    {
+        AutoLowest = 0,
+        KeyboardOnly = 1,
+        MouseOnly = 2
+    }
+
     internal struct BatteryReading
     {
         public KeyboardConnectionState State;
+        public int Percentage; // 0..100, or -1 if unknown
+        public DateTime Timestamp;
+    }
+
+    internal struct MouseReading
+    {
+        public MouseConnectionState State;
+        public string Name;
         public int Percentage; // 0..100, or -1 if unknown
         public DateTime Timestamp;
     }
@@ -313,6 +334,169 @@ namespace KeyboardBatteryTray
         }
     }
 
+    internal static class NativeBluetoothMouse
+    {
+        private const uint DIGCF_PRESENT = 0x00000002;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        private static readonly Guid GUID_DEVCLASS_BLUETOOTH = new Guid("E0CBF06C-CD8B-4647-BB8A-263B43F0F974");
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DEVPROPKEY
+        {
+            public Guid fmtid;
+            public uint pid;
+        }
+
+        private static readonly DEVPROPKEY DEVPKEY_Device_FriendlyName = new DEVPROPKEY
+        {
+            fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"),
+            pid = 14
+        };
+
+        private static readonly DEVPROPKEY DEVPKEY_Bluetooth_Battery = new DEVPROPKEY
+        {
+            fmtid = new Guid("104EA319-6EE2-4701-BD47-8DDBF425BBE5"),
+            pid = 2
+        };
+
+        private static readonly DEVPROPKEY DEVPKEY_Device_Connected = new DEVPROPKEY
+        {
+            fmtid = new Guid("83DA6326-97A6-4088-9453-A1923F573B29"),
+            pid = 15
+        };
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, string enumerator, IntPtr hwndParent, uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiEnumDeviceInfo(IntPtr deviceInfoSet, uint memberIndex, ref SP_DEVINFO_DATA deviceInfoData);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetupDiGetDeviceProperty(
+            IntPtr deviceInfoSet,
+            ref SP_DEVINFO_DATA deviceInfoData,
+            ref DEVPROPKEY propertyKey,
+            out uint propertyType,
+            byte[] propertyBuffer,
+            uint propertyBufferSize,
+            out uint requiredSize,
+            uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+        public static MouseReading ReadMxMouse()
+        {
+            Guid btClass = GUID_DEVCLASS_BLUETOOTH;
+            IntPtr devInfo = SetupDiGetClassDevs(ref btClass, null, IntPtr.Zero, DIGCF_PRESENT);
+            if (devInfo == INVALID_HANDLE_VALUE)
+            {
+                return new MouseReading { State = MouseConnectionState.NotFound, Name = "MX Master 4", Percentage = -1, Timestamp = DateTime.Now };
+            }
+
+            try
+            {
+                SP_DEVINFO_DATA devData = new SP_DEVINFO_DATA();
+                devData.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+
+                MouseReading? fallback = null;
+                uint idx = 0;
+                while (SetupDiEnumDeviceInfo(devInfo, idx, ref devData))
+                {
+                    idx++;
+                    string friendlyName = GetStringProperty(devInfo, ref devData, DEVPKEY_Device_FriendlyName);
+                    if (string.IsNullOrEmpty(friendlyName)) continue;
+
+                    bool isMx = friendlyName.IndexOf("MX Master", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                friendlyName.IndexOf("MX Anywhere", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                friendlyName.IndexOf("MX Vertical", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                friendlyName.IndexOf("MX Ergo", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (!isMx) continue;
+
+                    byte? battery = GetByteProperty(devInfo, ref devData, DEVPKEY_Bluetooth_Battery);
+                    bool? connected = GetBoolProperty(devInfo, ref devData, DEVPKEY_Device_Connected);
+
+                    int pct = (battery.HasValue && battery.Value <= 100) ? battery.Value : -1;
+                    bool isOnline = connected.HasValue ? connected.Value : (pct >= 0);
+
+                    MouseReading candidate = new MouseReading
+                    {
+                        Name = friendlyName.Trim(),
+                        Percentage = pct,
+                        State = isOnline ? MouseConnectionState.Connected : MouseConnectionState.Disconnected,
+                        Timestamp = DateTime.Now
+                    };
+
+                    if (isOnline && pct >= 0)
+                        return candidate;
+
+                    if (!fallback.HasValue || (pct >= 0 && fallback.Value.Percentage < 0))
+                        fallback = candidate;
+                }
+
+                if (fallback.HasValue)
+                    return fallback.Value;
+            }
+            finally
+            {
+                SetupDiDestroyDeviceInfoList(devInfo);
+            }
+
+            return new MouseReading
+            {
+                State = MouseConnectionState.NotFound,
+                Name = "MX Master 4",
+                Percentage = -1,
+                Timestamp = DateTime.Now
+            };
+        }
+
+        private static string GetStringProperty(IntPtr devInfo, ref SP_DEVINFO_DATA devData, DEVPROPKEY key)
+        {
+            uint propType, reqSize;
+            SetupDiGetDeviceProperty(devInfo, ref devData, ref key, out propType, null, 0, out reqSize, 0);
+            if (reqSize == 0 || reqSize > 2048) return null;
+
+            byte[] buf = new byte[reqSize];
+            if (!SetupDiGetDeviceProperty(devInfo, ref devData, ref key, out propType, buf, reqSize, out reqSize, 0))
+                return null;
+
+            return System.Text.Encoding.Unicode.GetString(buf).TrimEnd('\0');
+        }
+
+        private static byte? GetByteProperty(IntPtr devInfo, ref SP_DEVINFO_DATA devData, DEVPROPKEY key)
+        {
+            uint propType, reqSize;
+            byte[] buf = new byte[4];
+            if (!SetupDiGetDeviceProperty(devInfo, ref devData, ref key, out propType, buf, (uint)buf.Length, out reqSize, 0))
+                return null;
+
+            if (reqSize >= 1) return buf[0];
+            return null;
+        }
+
+        private static bool? GetBoolProperty(IntPtr devInfo, ref SP_DEVINFO_DATA devData, DEVPROPKEY key)
+        {
+            uint propType, reqSize;
+            byte[] buf = new byte[4];
+            if (!SetupDiGetDeviceProperty(devInfo, ref devData, ref key, out propType, buf, (uint)buf.Length, out reqSize, 0))
+                return null;
+
+            if (reqSize >= 1) return buf[0] != 0;
+            return null;
+        }
+    }
+
     internal static class TrayIconRenderer
     {
         [DllImport("user32.dll", SetLastError = true)]
@@ -340,20 +524,39 @@ namespace KeyboardBatteryTray
             return false;
         }
 
-        public static Icon CreateBatteryIcon(int displayPercent, KeyboardConnectionState state, out IntPtr rawHandle)
+        public static Color GetLevelAccent(int pct, bool online, bool wiredCharging, bool lightTaskbar)
+        {
+            if (wiredCharging) return Color.FromArgb(56, 189, 248);
+            if (!online || pct < 0 || pct > 100)
+                return lightTaskbar ? Color.FromArgb(130, 130, 136) : Color.FromArgb(135, 135, 142);
+            if (pct <= 20) return Color.FromArgb(248, 113, 113);
+            if (pct <= 45) return Color.FromArgb(251, 191, 36);
+            return Color.FromArgb(52, 211, 153);
+        }
+
+        public static Icon CreateDualBatteryIcon(
+            int kbPct, KeyboardConnectionState kbState,
+            int mxPct, MouseConnectionState mxState,
+            TrayIconMode mode,
+            out IntPtr rawHandle)
         {
             int size = GetSystemMetrics(SM_CXSMICON);
             if (size < 16) size = 16;
             if (size > 64) size = 32;
 
-            using (Bitmap bmp = RenderBitmap(size, displayPercent, state, IsLightTaskbar()))
+            using (Bitmap bmp = RenderDualBitmap(size, kbPct, kbState, mxPct, mxState, mode, IsLightTaskbar()))
             {
                 rawHandle = bmp.GetHicon();
                 return Icon.FromHandle(rawHandle);
             }
         }
 
-        public static Bitmap RenderBitmap(int size, int displayPercent, KeyboardConnectionState state, bool lightTaskbar)
+        public static Bitmap RenderDualBitmap(
+            int size,
+            int kbPct, KeyboardConnectionState kbState,
+            int mxPct, MouseConnectionState mxState,
+            TrayIconMode mode,
+            bool lightTaskbar)
         {
             Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(bmp))
@@ -363,37 +566,82 @@ namespace KeyboardBatteryTray
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 g.Clear(Color.Transparent);
 
-                bool hasNumber = displayPercent >= 0 && displayPercent <= 100;
-                bool isDimmed = (state == KeyboardConnectionState.Sleeping || state == KeyboardConnectionState.DongleDisconnected);
+                bool kbHasNum = kbPct >= 0 && kbPct <= 100 && kbState != KeyboardConnectionState.DongleDisconnected;
+                bool kbOnline = kbState == KeyboardConnectionState.Online;
+                bool kbWired = kbState == KeyboardConnectionState.WiredCharging;
 
-                Color accent;
-                if (state == KeyboardConnectionState.WiredCharging)
+                bool mxHasNum = mxPct >= 0 && mxPct <= 100 && mxState != MouseConnectionState.NotFound;
+                bool mxOnline = mxState == MouseConnectionState.Connected;
+
+                // Determine the headline number & its visual state
+                int displayPct = -1;
+                bool displayDimmed = false;
+                bool displayWiredOnly = false;
+
+                if (mode == TrayIconMode.KeyboardOnly)
                 {
-                    accent = Color.FromArgb(56, 189, 248); // Sky blue when wired/charging
+                    displayPct = kbHasNum ? kbPct : -1;
+                    displayDimmed = !kbOnline && !kbWired;
+                    displayWiredOnly = kbWired && !kbHasNum;
                 }
-                else if (!hasNumber || isDimmed)
+                else if (mode == TrayIconMode.MouseOnly)
                 {
-                    accent = lightTaskbar ? Color.FromArgb(130, 130, 136) : Color.FromArgb(142, 142, 147);
+                    displayPct = mxHasNum ? mxPct : -1;
+                    displayDimmed = !mxOnline;
                 }
-                else if (displayPercent <= 20)
+                else // AutoLowest
                 {
-                    accent = Color.FromArgb(248, 113, 113); // Soft red
+                    if (kbOnline && kbHasNum && mxOnline && mxHasNum)
+                    {
+                        displayPct = Math.Min(kbPct, mxPct);
+                        displayDimmed = false;
+                    }
+                    else if (kbOnline && kbHasNum)
+                    {
+                        displayPct = kbPct;
+                        displayDimmed = false;
+                    }
+                    else if (mxOnline && mxHasNum)
+                    {
+                        displayPct = mxPct;
+                        displayDimmed = false;
+                    }
+                    else if (kbWired && !kbHasNum)
+                    {
+                        displayWiredOnly = true;
+                    }
+                    else if (kbHasNum && mxHasNum)
+                    {
+                        displayPct = Math.Min(kbPct, mxPct);
+                        displayDimmed = true;
+                    }
+                    else if (kbHasNum)
+                    {
+                        displayPct = kbPct;
+                        displayDimmed = true;
+                    }
+                    else if (mxHasNum)
+                    {
+                        displayPct = mxPct;
+                        displayDimmed = true;
+                    }
+                    else
+                    {
+                        displayDimmed = true;
+                    }
                 }
-                else if (displayPercent <= 45)
-                {
-                    accent = Color.FromArgb(251, 191, 36); // Warm amber
-                }
-                else
-                {
-                    accent = Color.FromArgb(52, 211, 153); // Calm emerald
-                }
+
+                string text;
+                if (displayWiredOnly) text = "USB";
+                else if (displayPct >= 0) text = displayPct.ToString();
+                else text = "--";
 
                 Color textColor;
-                if (isDimmed)
+                if (displayDimmed)
                 {
                     textColor = lightTaskbar ? Color.FromArgb(115, 115, 120) : Color.FromArgb(165, 165, 170);
                 }
-                else if (hasNumber && displayPercent <= 20 && state == KeyboardConnectionState.Online)
+                else if (displayPct >= 0 && displayPct <= 20)
                 {
                     textColor = Color.FromArgb(252, 165, 165);
                 }
@@ -402,26 +650,19 @@ namespace KeyboardBatteryTray
                     textColor = lightTaskbar ? Color.FromArgb(24, 24, 27) : Color.FromArgb(250, 250, 250);
                 }
 
-                string text;
-                if (state == KeyboardConnectionState.WiredCharging && !hasNumber)
-                    text = "USB";
-                else if (hasNumber)
-                    text = displayPercent.ToString();
-                else
-                    text = "--";
+                bool showDualBars = (mode == TrayIconMode.AutoLowest) && (mxState != MouseConnectionState.NotFound);
 
-                // Choose crisp condensed font for 3 chars ("100" / "USB") and regular semibold for 1-2 chars
                 float fontSize;
                 string fontName;
                 if (text.Length >= 3)
                 {
                     fontName = HasFont("Bahnschrift Condensed") ? "Bahnschrift Condensed" : "Arial Narrow";
-                    fontSize = size * 0.56f;
+                    fontSize = showDualBars ? (size * 0.50f) : (size * 0.56f);
                 }
                 else
                 {
                     fontName = HasFont("Bahnschrift SemiCondensed") ? "Bahnschrift SemiCondensed" : "Segoe UI";
-                    fontSize = size * 0.57f;
+                    fontSize = showDualBars ? (size * 0.52f) : (size * 0.57f);
                 }
 
                 using (Font font = new Font(fontName, fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -430,44 +671,68 @@ namespace KeyboardBatteryTray
                 {
                     sf.Alignment = StringAlignment.Center;
                     sf.LineAlignment = StringAlignment.Center;
-                    RectangleF textRect = new RectangleF(-1f, 0f, size + 2f, size * 0.74f);
+                    float textH = showDualBars ? (size * 0.62f) : (size * 0.74f);
+                    RectangleF textRect = new RectangleF(-1f, -0.5f, size + 2f, textH);
                     g.DrawString(text, font, textBrush, textRect, sf);
                 }
 
-                // Bottom sleek battery gauge bar
                 float barMarginX = Math.Max(1f, size * 0.08f);
-                float barHeight = Math.Max(3f, (float)Math.Round(size * 0.16f));
-                float barY = size - barHeight - Math.Max(1f, size * 0.06f);
                 float barWidth = size - (barMarginX * 2f);
-                float radius = barHeight / 2f;
-
                 Color railColor = lightTaskbar
                     ? Color.FromArgb(55, 0, 0, 0)
                     : Color.FromArgb(65, 255, 255, 255);
 
-                using (GraphicsPath railPath = RoundedRect(barMarginX, barY, barWidth, barHeight, radius))
-                using (SolidBrush railBrush = new SolidBrush(railColor))
+                if (showDualBars)
                 {
-                    g.FillPath(railBrush, railPath);
+                    // Two ultra-crisp stacked pill bars: Top = Keyboard (MT-MK12), Bottom = Mouse (MX Master 4)
+                    float barH = Math.Max(2.2f, (float)Math.Round(size * 0.125f));
+                    float gap = Math.Max(1.5f, (float)Math.Round(size * 0.08f));
+                    float bottomY = size - barH - Math.Max(0.5f, size * 0.03f);
+                    float topY = bottomY - gap - barH;
+
+                    Color kbAccent = GetLevelAccent(kbPct, kbOnline, kbWired, lightTaskbar);
+                    float kbRatio = kbWired ? (kbHasNum ? Math.Max(0.15f, kbPct / 100f) : 1f) : (kbHasNum ? Math.Max(0.12f, kbPct / 100f) : 0f);
+                    DrawBar(g, barMarginX, topY, barWidth, barH, railColor, kbAccent, kbRatio);
+
+                    Color mxAccent = GetLevelAccent(mxPct, mxOnline, false, lightTaskbar);
+                    float mxRatio = mxHasNum ? Math.Max(0.12f, mxPct / 100f) : 0f;
+                    DrawBar(g, barMarginX, bottomY, barWidth, barH, railColor, mxAccent, mxRatio);
                 }
-
-                float fillRatio = 0f;
-                if (state == KeyboardConnectionState.WiredCharging)
-                    fillRatio = hasNumber ? Math.Max(0.15f, displayPercent / 100f) : 1.0f;
-                else if (hasNumber)
-                    fillRatio = Math.Max(0.12f, displayPercent / 100f);
-
-                if (fillRatio > 0f)
+                else
                 {
-                    float fillW = Math.Max(barHeight, barWidth * fillRatio);
-                    using (GraphicsPath fillPath = RoundedRect(barMarginX, barY, fillW, barHeight, radius))
-                    using (SolidBrush fillBrush = new SolidBrush(accent))
-                    {
-                        g.FillPath(fillBrush, fillPath);
-                    }
+                    float barH = Math.Max(3f, (float)Math.Round(size * 0.16f));
+                    float barY = size - barH - Math.Max(1f, size * 0.06f);
+                    bool useMouse = (mode == TrayIconMode.MouseOnly);
+                    Color accent = useMouse
+                        ? GetLevelAccent(mxPct, mxOnline, false, lightTaskbar)
+                        : GetLevelAccent(kbPct, kbOnline, kbWired, lightTaskbar);
+                    float ratio = useMouse
+                        ? (mxHasNum ? Math.Max(0.12f, mxPct / 100f) : 0f)
+                        : (kbWired ? (kbHasNum ? Math.Max(0.15f, kbPct / 100f) : 1f) : (kbHasNum ? Math.Max(0.12f, kbPct / 100f) : 0f));
+                    DrawBar(g, barMarginX, barY, barWidth, barH, railColor, accent, ratio);
                 }
             }
             return bmp;
+        }
+
+        private static void DrawBar(Graphics g, float x, float y, float w, float h, Color railColor, Color fillColor, float ratio)
+        {
+            float r = h / 2f;
+            using (GraphicsPath railPath = RoundedRect(x, y, w, h, r))
+            using (SolidBrush railBrush = new SolidBrush(railColor))
+            {
+                g.FillPath(railBrush, railPath);
+            }
+
+            if (ratio > 0f)
+            {
+                float fillW = Math.Max(h, Math.Min(w, w * ratio));
+                using (GraphicsPath fillPath = RoundedRect(x, y, fillW, h, r))
+                using (SolidBrush fillBrush = new SolidBrush(fillColor))
+                {
+                    g.FillPath(fillBrush, fillPath);
+                }
+            }
         }
 
         public static void ReleaseIcon(Icon icon, IntPtr rawHandle)
@@ -520,19 +785,30 @@ namespace KeyboardBatteryTray
 
         private readonly Action _onRefresh;
         private readonly Button _refreshBtn;
-        private int _displayPercent = -1;
-        private KeyboardConnectionState _state = KeyboardConnectionState.DongleDisconnected;
-        private DateTime _updatedAt = DateTime.Now;
         private readonly float _scale;
+
+        private int _kbPercent = -1;
+        private KeyboardConnectionState _kbState = KeyboardConnectionState.DongleDisconnected;
+        private string _mxName = "MX Master 4";
+        private int _mxPercent = -1;
+        private MouseConnectionState _mxState = MouseConnectionState.NotFound;
+        private DateTime _updatedAt = DateTime.Now;
 
         private int S(float v) { return (int)Math.Round(v * _scale); }
 
-        public BatteryFlyoutForm(Action onRefresh)
+        public BatteryFlyoutForm(Action onRefresh, float overrideScale = 0f)
         {
             _onRefresh = onRefresh;
-            using (Graphics g = CreateGraphics())
+            if (overrideScale > 0f)
             {
-                _scale = g.DpiX / 96f;
+                _scale = overrideScale;
+            }
+            else
+            {
+                using (Graphics g = CreateGraphics())
+                {
+                    _scale = g.DpiX / 96f;
+                }
             }
             if (_scale < 1f) _scale = 1f;
 
@@ -541,12 +817,12 @@ namespace KeyboardBatteryTray
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            Size = new Size(S(244), S(124));
+            Size = new Size(S(286), S(198));
 
             bool light = TrayIconRenderer.IsLightTaskbar();
-            BackColor = light ? Color.FromArgb(248, 248, 250) : Color.FromArgb(32, 32, 34);
+            BackColor = light ? Color.FromArgb(248, 248, 250) : Color.FromArgb(30, 30, 34);
             Color fgMain = light ? Color.FromArgb(24, 24, 27) : Color.FromArgb(245, 245, 247);
-            Color btnBg = light ? Color.FromArgb(234, 234, 240) : Color.FromArgb(48, 48, 54);
+            Color btnBg = light ? Color.FromArgb(234, 234, 240) : Color.FromArgb(46, 46, 52);
 
             _refreshBtn = new Button
             {
@@ -554,9 +830,9 @@ namespace KeyboardBatteryTray
                 FlatStyle = FlatStyle.Flat,
                 BackColor = btnBg,
                 ForeColor = fgMain,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
-                Size = new Size(S(58), S(26)),
-                Location = new Point(S(16), S(38)),
+                Font = new Font("Segoe UI", 8.2f, FontStyle.Regular),
+                Size = new Size(S(56), S(24)),
+                Location = new Point(S(16), S(162)),
                 Cursor = Cursors.Hand,
                 TabStop = false
             };
@@ -581,106 +857,148 @@ namespace KeyboardBatteryTray
             catch { }
         }
 
-        public void UpdateData(int displayPercent, KeyboardConnectionState state, DateTime updatedAt)
+        public void UpdateData(
+            int kbPercent, KeyboardConnectionState kbState,
+            string mxName, int mxPercent, MouseConnectionState mxState,
+            DateTime updatedAt)
         {
-            _displayPercent = displayPercent;
-            _state = state;
+            _kbPercent = kbPercent;
+            _kbState = kbState;
+            _mxName = string.IsNullOrEmpty(mxName) ? "MX Master 4" : mxName;
+            _mxPercent = mxPercent;
+            _mxState = mxState;
             _updatedAt = updatedAt;
             Invalidate();
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        public void RenderToGraphics(Graphics g, bool light)
         {
-            base.OnPaint(e);
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-            bool light = TrayIconRenderer.IsLightTaskbar();
+            Color bg = light ? Color.FromArgb(248, 248, 250) : Color.FromArgb(30, 30, 34);
             Color fgMain = light ? Color.FromArgb(24, 24, 27) : Color.FromArgb(245, 245, 247);
-            Color fgMuted = light ? Color.FromArgb(100, 100, 108) : Color.FromArgb(160, 160, 168);
-            Color railBg = light ? Color.FromArgb(224, 224, 230) : Color.FromArgb(56, 56, 62);
-            Color border = light ? Color.FromArgb(215, 215, 222) : Color.FromArgb(62, 62, 68);
+            Color fgMuted = light ? Color.FromArgb(100, 100, 108) : Color.FromArgb(158, 158, 168);
+            Color railBg = light ? Color.FromArgb(224, 224, 230) : Color.FromArgb(54, 54, 60);
+            Color divider = light ? Color.FromArgb(228, 228, 234) : Color.FromArgb(48, 48, 54);
+            Color border = light ? Color.FromArgb(215, 215, 222) : Color.FromArgb(60, 60, 66);
 
+            g.Clear(bg);
             using (Pen bp = new Pen(border, 1f))
             {
                 g.DrawRectangle(bp, 0, 0, Width - 1, Height - 1);
             }
 
-            bool hasPct = _displayPercent >= 0 && _displayPercent <= 100;
-            string pctText = hasPct ? (_displayPercent + "%") : (_state == KeyboardConnectionState.WiredCharging ? "سلكي" : "--");
-
-            Color fillColor = Color.FromArgb(52, 211, 153);
-            if (_state == KeyboardConnectionState.WiredCharging) fillColor = Color.FromArgb(56, 189, 248);
-            else if (!hasPct || _state != KeyboardConnectionState.Online) fillColor = Color.FromArgb(142, 142, 147);
-            else if (_displayPercent <= 20) fillColor = Color.FromArgb(248, 113, 113);
-            else if (_displayPercent <= 45) fillColor = Color.FromArgb(251, 191, 36);
-
-            string stateText;
-            switch (_state)
+            // Device 1: Meetion MT-MK12
+            bool kbHasPct = _kbPercent >= 0 && _kbPercent <= 100 && _kbState != KeyboardConnectionState.DongleDisconnected;
+            string kbPctText = kbHasPct ? (_kbPercent + "%") : (_kbState == KeyboardConnectionState.WiredCharging ? "سلكي" : "--");
+            string kbStatus;
+            switch (_kbState)
             {
-                case KeyboardConnectionState.Online:
-                    stateText = "متصل (2.4GHz)";
-                    break;
-                case KeyboardConnectionState.Sleeping:
-                    stateText = "بوضع السكون — آخر قراءة";
-                    break;
-                case KeyboardConnectionState.WiredCharging:
-                    stateText = "موصول بالسلك (شحن)";
-                    break;
-                default:
-                    stateText = "الدونغل غير موصول";
-                    break;
+                case KeyboardConnectionState.Online: kbStatus = "متصل • 2.4GHz"; break;
+                case KeyboardConnectionState.Sleeping: kbStatus = "وضع السكون — آخر قراءة"; break;
+                case KeyboardConnectionState.WiredCharging: kbStatus = "موصول بالسلك (شحن)"; break;
+                default: kbStatus = "الدونغل غير موصول"; break;
             }
-            string footerText = stateText + "  •  " + _updatedAt.ToString("h:mm tt");
+            Color kbFill = TrayIconRenderer.GetLevelAccent(
+                _kbPercent,
+                _kbState == KeyboardConnectionState.Online,
+                _kbState == KeyboardConnectionState.WiredCharging,
+                light);
+            float kbRatio = kbHasPct ? (_kbPercent / 100f) : (_kbState == KeyboardConnectionState.WiredCharging ? 1f : 0f);
 
+            DrawDeviceRow(g, S(14), "كيبورد Meetion MT-MK12", kbStatus, kbPctText, kbFill, kbRatio, fgMain, fgMuted, railBg);
+
+            // Subtle divider
+            using (Pen dp = new Pen(divider, 1f))
+            {
+                g.DrawLine(dp, S(16), S(82), Width - S(16), S(82));
+            }
+
+            // Device 2: MX Master 4
+            bool mxHasPct = _mxPercent >= 0 && _mxPercent <= 100 && _mxState != MouseConnectionState.NotFound;
+            string mxPctText = mxHasPct ? (_mxPercent + "%") : "--";
+            string mxStatus;
+            switch (_mxState)
+            {
+                case MouseConnectionState.Connected: mxStatus = "متصل • Bluetooth"; break;
+                case MouseConnectionState.Disconnected: mxStatus = "غير متصل — آخر قراءة"; break;
+                default: mxStatus = "غير مقترن / غير متصل"; break;
+            }
+            Color mxFill = TrayIconRenderer.GetLevelAccent(
+                _mxPercent,
+                _mxState == MouseConnectionState.Connected,
+                false,
+                light);
+            float mxRatio = mxHasPct ? (_mxPercent / 100f) : 0f;
+
+            DrawDeviceRow(g, S(92), "ماوس " + _mxName, mxStatus, mxPctText, mxFill, mxRatio, fgMain, fgMuted, railBg);
+
+            // Footer timestamp (right-aligned)
             using (StringFormat rtlRight = new StringFormat(StringFormatFlags.DirectionRightToLeft))
+            using (Font fFoot = new Font("Segoe UI", 8f, FontStyle.Regular))
+            using (SolidBrush bMuted = new SolidBrush(fgMuted))
+            {
+                rtlRight.Alignment = StringAlignment.Near;
+                rtlRight.LineAlignment = StringAlignment.Center;
+                g.DrawString("آخر تحديث  •  " + _updatedAt.ToString("h:mm tt"), fFoot, bMuted,
+                    new RectangleF(S(80), S(162), Width - S(96), S(24)), rtlRight);
+            }
+        }
+
+        private void DrawDeviceRow(
+            Graphics g, int topY, string title, string subtitle, string pctText,
+            Color fillColor, float ratio, Color fgMain, Color fgMuted, Color railBg)
+        {
+            using (StringFormat rtlRight = new StringFormat(StringFormatFlags.DirectionRightToLeft))
+            using (StringFormat ltrLeft = new StringFormat(StringFormatFlags.NoWrap))
+            using (Font fTitle = new Font("Segoe UI Semibold", 9.3f, FontStyle.Bold))
+            using (Font fSub = new Font("Segoe UI", 8f, FontStyle.Regular))
+            using (Font fPct = new Font("Segoe UI Semibold", 14.5f, FontStyle.Bold))
+            using (SolidBrush bMain = new SolidBrush(fgMain))
+            using (SolidBrush bMuted = new SolidBrush(fgMuted))
             {
                 rtlRight.Alignment = StringAlignment.Near;
                 rtlRight.LineAlignment = StringAlignment.Near;
+                ltrLeft.Alignment = StringAlignment.Near;
+                ltrLeft.LineAlignment = StringAlignment.Center;
 
-                using (Font fTitle = new Font("Segoe UI", 9f, FontStyle.Regular))
-                using (SolidBrush bMuted = new SolidBrush(fgMuted))
+                // Right side: device title + connection subtitle
+                g.DrawString(title, fTitle, bMain, new RectangleF(S(94), topY, Width - S(110), S(20)), rtlRight);
+                g.DrawString(subtitle, fSub, bMuted, new RectangleF(S(94), topY + S(20), Width - S(110), S(18)), rtlRight);
+
+                // Left side: crisp percentage (fits 100% cleanly without wrapping)
+                g.DrawString(pctText, fPct, bMain, new RectangleF(S(16), topY + S(2), S(78), S(34)), ltrLeft);
+            }
+
+            // Rounded progress bar
+            float barX = S(16);
+            float barY = topY + S(44);
+            float barW = Width - S(32);
+            float barH = S(6);
+            float r = barH / 2f;
+
+            using (GraphicsPath railPath = MakeRoundedRect(barX, barY, barW, barH, r))
+            using (SolidBrush railBrush = new SolidBrush(railBg))
+            {
+                g.FillPath(railBrush, railPath);
+            }
+
+            if (ratio > 0f)
+            {
+                float fw = Math.Max(barH, Math.Min(barW, barW * ratio));
+                using (GraphicsPath fillPath = MakeRoundedRect(barX, barY, fw, barH, r))
+                using (SolidBrush fillBrush = new SolidBrush(fillColor))
                 {
-                    g.DrawString("كيبورد Meetion", fTitle, bMuted, new RectangleF(S(16), S(14), Width - S(32), S(20)), rtlRight);
-                }
-
-                using (Font fPct = new Font("Segoe UI Semibold", 20f, FontStyle.Bold))
-                using (SolidBrush bMain = new SolidBrush(fgMain))
-                {
-                    g.DrawString(pctText, fPct, bMain, new RectangleF(S(82), S(32), Width - S(98), S(38)), rtlRight);
-                }
-
-                // Rounded progress bar
-                float barX = S(16);
-                float barY = S(78);
-                float barW = Width - S(32);
-                float barH = S(7);
-                float r = barH / 2f;
-
-                using (GraphicsPath railPath = MakeRoundedRect(barX, barY, barW, barH, r))
-                using (SolidBrush railBrush = new SolidBrush(railBg))
-                {
-                    g.FillPath(railBrush, railPath);
-                }
-
-                float ratio = hasPct ? (_displayPercent / 100f) : (_state == KeyboardConnectionState.WiredCharging ? 1f : 0f);
-                if (ratio > 0f)
-                {
-                    float fw = Math.Max(barH, barW * ratio);
-                    using (GraphicsPath fillPath = MakeRoundedRect(barX, barY, fw, barH, r))
-                    using (SolidBrush fillBrush = new SolidBrush(fillColor))
-                    {
-                        g.FillPath(fillBrush, fillPath);
-                    }
-                }
-
-                using (Font fFoot = new Font("Segoe UI", 8.2f, FontStyle.Regular))
-                using (SolidBrush bMuted = new SolidBrush(fgMuted))
-                {
-                    g.DrawString(footerText, fFoot, bMuted, new RectangleF(S(16), S(95), Width - S(32), S(20)), rtlRight);
+                    g.FillPath(fillBrush, fillPath);
                 }
             }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            RenderToGraphics(e.Graphics, TrayIconRenderer.IsLightTaskbar());
         }
 
         private static GraphicsPath MakeRoundedRect(float x, float y, float w, float h, float r)
@@ -719,30 +1037,60 @@ namespace KeyboardBatteryTray
         private readonly System.Windows.Forms.Timer _pollTimer;
         private System.Windows.Forms.Timer _pinTimer;
         private int _pinAttempts;
-        private readonly ToolStripMenuItem _statusItem;
+
+        private readonly ToolStripMenuItem _kbStatusItem;
+        private readonly ToolStripMenuItem _mxStatusItem;
+        private readonly ToolStripMenuItem _modeAutoItem;
+        private readonly ToolStripMenuItem _modeKbItem;
+        private readonly ToolStripMenuItem _modeMxItem;
         private readonly ToolStripMenuItem _startupItem;
         private readonly BatteryFlyoutForm _flyout;
 
         private Icon _currentIcon;
         private IntPtr _currentIconHandle = IntPtr.Zero;
-        private int _lastKnownPercent = -1;
-        private KeyboardConnectionState _lastState = KeyboardConnectionState.DongleDisconnected;
+
+        private int _kbLastPct = -1;
+        private KeyboardConnectionState _kbState = KeyboardConnectionState.DongleDisconnected;
+        private bool _kbWarned20;
+        private bool _kbWarned10;
+
+        private string _mxName = "MX Master 4";
+        private int _mxLastPct = -1;
+        private MouseConnectionState _mxState = MouseConnectionState.NotFound;
+        private bool _mxWarned20;
+        private bool _mxWarned10;
+
+        private TrayIconMode _iconMode;
         private DateTime _lastUpdated = DateTime.Now;
-        private bool _warned20;
-        private bool _warned10;
 
         public TrayAppContext()
         {
-            _flyout = new BatteryFlyoutForm(() => RefreshBattery(true));
+            _iconMode = LoadIconMode();
+            _flyout = new BatteryFlyoutForm(() => RefreshAll(true));
 
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.RightToLeft = RightToLeft.Yes;
 
-            _statusItem = new ToolStripMenuItem("كيبورد Meetion: جاري القراءة...");
-            _statusItem.Enabled = false;
+            _kbStatusItem = new ToolStripMenuItem("كيبورد Meetion: جاري القراءة...");
+            _kbStatusItem.Enabled = false;
+
+            _mxStatusItem = new ToolStripMenuItem("ماوس MX Master 4: جاري القراءة...");
+            _mxStatusItem.Enabled = false;
 
             ToolStripMenuItem refreshItem = new ToolStripMenuItem("تحديث الآن");
-            refreshItem.Click += (s, e) => RefreshBattery(true);
+            refreshItem.Click += (s, e) => RefreshAll(true);
+
+            ToolStripMenuItem modeMenu = new ToolStripMenuItem("أيقونة الشريط");
+            _modeAutoItem = new ToolStripMenuItem("تلقائي (الأقل شحناً + شريطين)");
+            _modeKbItem = new ToolStripMenuItem("الكيبورد فقط");
+            _modeMxItem = new ToolStripMenuItem("الماوس فقط");
+            _modeAutoItem.Click += (s, e) => SetIconMode(TrayIconMode.AutoLowest);
+            _modeKbItem.Click += (s, e) => SetIconMode(TrayIconMode.KeyboardOnly);
+            _modeMxItem.Click += (s, e) => SetIconMode(TrayIconMode.MouseOnly);
+            modeMenu.DropDownItems.Add(_modeAutoItem);
+            modeMenu.DropDownItems.Add(_modeKbItem);
+            modeMenu.DropDownItems.Add(_modeMxItem);
+            SyncModeChecks();
 
             _startupItem = new ToolStripMenuItem("تشغيل تلقائي مع ويندوز");
             _startupItem.CheckOnClick = true;
@@ -752,16 +1100,19 @@ namespace KeyboardBatteryTray
             ToolStripMenuItem exitItem = new ToolStripMenuItem("إغلاق");
             exitItem.Click += (s, e) => ExitThread();
 
-            menu.Items.Add(_statusItem);
-            menu.Items.Add(refreshItem);
+            menu.Items.Add(_kbStatusItem);
+            menu.Items.Add(_mxStatusItem);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(refreshItem);
+            menu.Items.Add(modeMenu);
             menu.Items.Add(_startupItem);
+            menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
 
             _notifyIcon = new NotifyIcon
             {
                 ContextMenuStrip = menu,
-                Text = "Meetion Keyboard Battery"
+                Text = "Meetion & MX Battery"
             };
 
             _notifyIcon.MouseUp += (s, e) =>
@@ -774,8 +1125,8 @@ namespace KeyboardBatteryTray
                     }
                     else
                     {
-                        RefreshBattery(false);
-                        _flyout.UpdateData(_lastKnownPercent, _lastState, _lastUpdated);
+                        RefreshAll(false);
+                        _flyout.UpdateData(_kbLastPct, _kbState, _mxName, _mxLastPct, _mxState, _lastUpdated);
                         _flyout.ShowNearCursor();
                     }
                 }
@@ -786,12 +1137,57 @@ namespace KeyboardBatteryTray
 
             _pollTimer = new System.Windows.Forms.Timer();
             _pollTimer.Interval = 60 * 1000; // Every 60 seconds
-            _pollTimer.Tick += (s, e) => RefreshBattery(false);
+            _pollTimer.Tick += (s, e) => RefreshAll(false);
             _pollTimer.Start();
 
-            RefreshBattery(false);
+            RefreshAll(false);
             _notifyIcon.Visible = true;
             ScheduleAutoPinIfFirstRun();
+        }
+
+        private void SetIconMode(TrayIconMode mode)
+        {
+            _iconMode = mode;
+            SaveIconMode(mode);
+            SyncModeChecks();
+            UpdateTrayVisuals();
+        }
+
+        private void SyncModeChecks()
+        {
+            _modeAutoItem.Checked = (_iconMode == TrayIconMode.AutoLowest);
+            _modeKbItem.Checked = (_iconMode == TrayIconMode.KeyboardOnly);
+            _modeMxItem.Checked = (_iconMode == TrayIconMode.MouseOnly);
+        }
+
+        private static TrayIconMode LoadIconMode()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(AppStateRegKey, false))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue("IconMode");
+                        if (v is int && Enum.IsDefined(typeof(TrayIconMode), (int)v))
+                            return (TrayIconMode)(int)v;
+                    }
+                }
+            }
+            catch { }
+            return TrayIconMode.AutoLowest;
+        }
+
+        private static void SaveIconMode(TrayIconMode mode)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(AppStateRegKey))
+                {
+                    if (k != null) k.SetValue("IconMode", (int)mode, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
         }
 
         private void ScheduleAutoPinIfFirstRun()
@@ -862,7 +1258,7 @@ namespace KeyboardBatteryTray
         {
             if (e.Mode == PowerModes.Resume)
             {
-                RefreshBattery(false);
+                RefreshAll(false);
             }
         }
 
@@ -874,83 +1270,109 @@ namespace KeyboardBatteryTray
             }
         }
 
-        private void RefreshBattery(bool updateFlyoutIfOpen)
+        private void RefreshAll(bool updateFlyoutIfOpen)
         {
-            BatteryReading reading = NativeHid.ReadBattery();
-            _lastState = reading.State;
-            _lastUpdated = reading.Timestamp;
+            BatteryReading kb = NativeHid.ReadBattery();
+            MouseReading mx = NativeBluetoothMouse.ReadMxMouse();
 
-            if (reading.Percentage >= 0 && reading.Percentage <= 100)
+            _kbState = kb.State;
+            if (kb.Percentage >= 0 && kb.Percentage <= 100)
             {
-                _lastKnownPercent = reading.Percentage;
-
-                if (reading.Percentage > 25)
-                {
-                    _warned20 = false;
-                    _warned10 = false;
-                }
-                else if (reading.State == KeyboardConnectionState.Online)
-                {
-                    if (reading.Percentage <= 10 && !_warned10)
-                    {
-                        _warned10 = true;
-                        _warned20 = true;
-                        _notifyIcon.ShowBalloonTip(4000, "بطارية الكيبورد منخفضة جداً", "بطارية كيبورد Meetion وصلت إلى " + reading.Percentage + "%", ToolTipIcon.Warning);
-                    }
-                    else if (reading.Percentage <= 20 && !_warned20)
-                    {
-                        _warned20 = true;
-                        _notifyIcon.ShowBalloonTip(4000, "بطارية الكيبورد منخفضة", "بطارية كيبورد Meetion وصلت إلى " + reading.Percentage + "%", ToolTipIcon.Info);
-                    }
-                }
+                _kbLastPct = kb.Percentage;
+                CheckLowAlert("كيبورد Meetion", kb.Percentage, kb.State == KeyboardConnectionState.Online, ref _kbWarned20, ref _kbWarned10);
             }
 
+            _mxState = mx.State;
+            if (!string.IsNullOrEmpty(mx.Name)) _mxName = mx.Name;
+            if (mx.Percentage >= 0 && mx.Percentage <= 100)
+            {
+                _mxLastPct = mx.Percentage;
+                CheckLowAlert("ماوس " + _mxName, mx.Percentage, mx.State == MouseConnectionState.Connected, ref _mxWarned20, ref _mxWarned10);
+            }
+
+            _lastUpdated = DateTime.Now;
             UpdateTrayVisuals();
 
             if (updateFlyoutIfOpen && _flyout.Visible)
             {
-                _flyout.UpdateData(_lastKnownPercent, _lastState, _lastUpdated);
+                _flyout.UpdateData(_kbLastPct, _kbState, _mxName, _mxLastPct, _mxState, _lastUpdated);
+            }
+        }
+
+        private void CheckLowAlert(string deviceLabel, int pct, bool isOnline, ref bool warned20, ref bool warned10)
+        {
+            if (pct > 25)
+            {
+                warned20 = false;
+                warned10 = false;
+                return;
+            }
+            if (!isOnline) return;
+
+            if (pct <= 10 && !warned10)
+            {
+                warned10 = true;
+                warned20 = true;
+                _notifyIcon.ShowBalloonTip(4000, "البطارية منخفضة جداً", "بطارية " + deviceLabel + " وصلت إلى " + pct + "%", ToolTipIcon.Warning);
+            }
+            else if (pct <= 20 && !warned20)
+            {
+                warned20 = true;
+                _notifyIcon.ShowBalloonTip(4000, "البطارية منخفضة", "بطارية " + deviceLabel + " وصلت إلى " + pct + "%", ToolTipIcon.Info);
             }
         }
 
         private void UpdateTrayVisuals()
         {
-            int displayPct = (_lastState == KeyboardConnectionState.DongleDisconnected) ? -1 : _lastKnownPercent;
+            int kbDisp = (_kbState == KeyboardConnectionState.DongleDisconnected) ? -1 : _kbLastPct;
+            int mxDisp = (_mxState == MouseConnectionState.NotFound) ? -1 : _mxLastPct;
 
             IntPtr newHandle;
-            Icon newIcon = TrayIconRenderer.CreateBatteryIcon(displayPct, _lastState, out newHandle);
+            Icon newIcon = TrayIconRenderer.CreateDualBatteryIcon(kbDisp, _kbState, mxDisp, _mxState, _iconMode, out newHandle);
             _notifyIcon.Icon = newIcon;
 
             TrayIconRenderer.ReleaseIcon(_currentIcon, _currentIconHandle);
             _currentIcon = newIcon;
             _currentIconHandle = newHandle;
 
-            string tip;
-            string menuText;
-            if (_lastState == KeyboardConnectionState.Online && displayPct >= 0)
-            {
-                tip = "Meetion Keyboard: " + displayPct + "%";
-                menuText = "كيبورد Meetion: " + displayPct + "% (متصل)";
-            }
-            else if (_lastState == KeyboardConnectionState.WiredCharging)
-            {
-                tip = displayPct >= 0 ? ("Meetion Keyboard: " + displayPct + "% (Wired)") : "Meetion Keyboard: Wired / Charging";
-                menuText = "كيبورد Meetion: موصول بالسلك";
-            }
-            else if (_lastState == KeyboardConnectionState.Sleeping)
-            {
-                tip = displayPct >= 0 ? ("Meetion Keyboard: " + displayPct + "% (Sleeping)") : "Meetion Keyboard: Sleeping";
-                menuText = displayPct >= 0 ? ("كيبورد Meetion: " + displayPct + "% (سكون)") : "كيبورد Meetion: بوضع السكون";
-            }
-            else
-            {
-                tip = "Meetion Keyboard: Disconnected";
-                menuText = "كيبورد Meetion: الدونغل غير موصول";
-            }
-
+            string kbTip = FormatShortKb(kbDisp, _kbState);
+            string mxTip = FormatShortMx(_mxName, mxDisp, _mxState);
+            string tip = (_mxState == MouseConnectionState.NotFound) ? kbTip : (kbTip + "\n" + mxTip);
             if (tip.Length > 63) tip = tip.Substring(0, 63);
             _notifyIcon.Text = tip;
-            _statusItem.Text = menuText;
+
+            _kbStatusItem.Text = FormatArabicKb(kbDisp, _kbState);
+            _mxStatusItem.Text = FormatArabicMx(_mxName, mxDisp, _mxState);
+        }
+
+        private static string FormatShortKb(int pct, KeyboardConnectionState st)
+        {
+            if (st == KeyboardConnectionState.Online && pct >= 0) return "MT-MK12: " + pct + "%";
+            if (st == KeyboardConnectionState.WiredCharging) return pct >= 0 ? ("MT-MK12: " + pct + "% (USB)") : "MT-MK12: USB";
+            if (st == KeyboardConnectionState.Sleeping) return pct >= 0 ? ("MT-MK12: " + pct + "% (Sleep)") : "MT-MK12: Sleep";
+            return "MT-MK12: Offline";
+        }
+
+        private static string FormatShortMx(string name, int pct, MouseConnectionState st)
+        {
+            if (st == MouseConnectionState.Connected && pct >= 0) return name + ": " + pct + "%";
+            if (st == MouseConnectionState.Disconnected && pct >= 0) return name + ": " + pct + "% (Off)";
+            return name + ": Offline";
+        }
+
+        private static string FormatArabicKb(int pct, KeyboardConnectionState st)
+        {
+            if (st == KeyboardConnectionState.Online && pct >= 0) return "كيبورد MT-MK12: " + pct + "% (متصل)";
+            if (st == KeyboardConnectionState.WiredCharging) return "كيبورد MT-MK12: موصول بالسلك";
+            if (st == KeyboardConnectionState.Sleeping) return pct >= 0 ? ("كيبورد MT-MK12: " + pct + "% (سكون)") : "كيبورد MT-MK12: بوضع السكون";
+            return "كيبورد MT-MK12: الدونغل غير موصول";
+        }
+
+        private static string FormatArabicMx(string name, int pct, MouseConnectionState st)
+        {
+            if (st == MouseConnectionState.Connected && pct >= 0) return "ماوس " + name + ": " + pct + "% (متصل)";
+            if (st == MouseConnectionState.Disconnected && pct >= 0) return "ماوس " + name + ": " + pct + "% (غير متصل)";
+            return "ماوس " + name + ": غير متصل";
         }
 
         public static bool IsStartupEnabled()
@@ -1025,30 +1447,55 @@ namespace KeyboardBatteryTray
 
             if (args.Length >= 2 && args[0] == "--test-read")
             {
-                BatteryReading r = NativeHid.ReadBattery();
-                File.WriteAllText(args[1], r.State + "|" + r.Percentage + "|" + r.Timestamp.ToString("O"));
+                BatteryReading kb = NativeHid.ReadBattery();
+                MouseReading mx = NativeBluetoothMouse.ReadMxMouse();
+                string report =
+                    "KB|" + kb.State + "|" + kb.Percentage + Environment.NewLine +
+                    "MX|" + mx.Name + "|" + mx.State + "|" + mx.Percentage + Environment.NewLine;
+                File.WriteAllText(args[1], report);
                 return;
             }
 
-            // Preview helper mode: --preview <outputDir> renders sample icons for visual inspection
             if (args.Length >= 2 && args[0] == "--preview")
             {
                 string outDir = args[1];
                 Directory.CreateDirectory(outDir);
-                int[] samples = new[] { 100, 78, 35, 15, -1 };
-                using (Bitmap sheet = new Bitmap(samples.Length * 44 + 16, 56))
+
+                // 1. Dual-bar tray icon states preview
+                var cases = new[]
+                {
+                    Tuple.Create(100, KeyboardConnectionState.Online, 100, MouseConnectionState.Connected),
+                    Tuple.Create(82,  KeyboardConnectionState.Online, 64,  MouseConnectionState.Connected),
+                    Tuple.Create(75,  KeyboardConnectionState.Online, 32,  MouseConnectionState.Connected),
+                    Tuple.Create(14,  KeyboardConnectionState.Online, 88,  MouseConnectionState.Connected),
+                    Tuple.Create(60,  KeyboardConnectionState.Sleeping, 90, MouseConnectionState.Disconnected)
+                };
+
+                using (Bitmap sheet = new Bitmap(cases.Length * 44 + 16, 56))
                 using (Graphics g = Graphics.FromImage(sheet))
                 {
                     g.Clear(Color.FromArgb(31, 31, 31));
-                    for (int i = 0; i < samples.Length; i++)
+                    for (int i = 0; i < cases.Length; i++)
                     {
-                        KeyboardConnectionState st = samples[i] < 0 ? KeyboardConnectionState.Sleeping : KeyboardConnectionState.Online;
-                        using (Bitmap iconBmp = TrayIconRenderer.RenderBitmap(24, samples[i], st, false))
+                        var c = cases[i];
+                        using (Bitmap iconBmp = TrayIconRenderer.RenderDualBitmap(24, c.Item1, c.Item2, c.Item3, c.Item4, TrayIconMode.AutoLowest, false))
                         {
                             g.DrawImage(iconBmp, 16 + i * 44, 16);
                         }
                     }
                     sheet.Save(Path.Combine(outDir, "tray_preview.png"), System.Drawing.Imaging.ImageFormat.Png);
+                }
+
+                // 2. Flyout preview at 150% DPI
+                using (BatteryFlyoutForm flyout = new BatteryFlyoutForm(() => { }, 1.5f))
+                {
+                    flyout.UpdateData(98, KeyboardConnectionState.Online, "MX Master 4", 100, MouseConnectionState.Connected, DateTime.Now);
+                    using (Bitmap fbmp = new Bitmap(flyout.Width, flyout.Height))
+                    using (Graphics fg = Graphics.FromImage(fbmp))
+                    {
+                        flyout.RenderToGraphics(fg, false);
+                        fbmp.Save(Path.Combine(outDir, "flyout_preview.png"), System.Drawing.Imaging.ImageFormat.Png);
+                    }
                 }
                 return;
             }

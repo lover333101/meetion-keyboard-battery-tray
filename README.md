@@ -1,8 +1,10 @@
-# Meetion MT-MK12 Keyboard Battery Tray
+# Meetion MT-MK12 & MX Master 4 Battery Tray
 
-A lightweight (~28 KB) native Windows 11/10 system tray indicator that reads the live battery percentage of the **Meetion MT-MK12** 2.4GHz wireless mechanical keyboard directly over its USB dongle via raw HID — with zero background bloat, no Electron driver required, and automatic Windows 11 taskbar pinning.
+A lightweight (~36 KB) native Windows 11/10 system tray indicator that reads live battery percentages for both the **Meetion MT-MK12** 2.4GHz wireless mechanical keyboard (via raw USB HID) and the **Logitech MX Master 4** mouse (via Windows Bluetooth LE PnP properties) — with zero background bloat, no Electron driver required, and automatic Windows 11 taskbar pinning.
 
 ![Tray icon states preview](assets/tray_preview.png)
+
+![Flyout preview](assets/flyout_preview.png)
 
 ## Why This Exists
 
@@ -92,9 +94,23 @@ Commands with the high bit set (`0x80`–`0xFF`) are answered directly by the 2.
 
 ---
 
+## Logitech MX Master 4 Bluetooth LE Telemetry
+
+The **Logitech MX Master 4** (`VID 0x046D`, `PID 0xB042`, `REV 0x0017`, Bluetooth LE GATT Battery Service `0x180F`) is read directly through Win32 `setupapi.dll` (`SetupDiGetClassDevs` on `GUID_DEVCLASS_BLUETOOTH` `{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}` + `SetupDiGetDevicePropertyW`):
+
+| PnP `DEVPROPKEY` | Type | Meaning |
+| --- | --- | --- |
+| `{A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14` | `String` | Friendly name (`MX Master 4`) |
+| `{104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2` | `Byte` | Live battery percentage (`0`–`100`) |
+| `{83DA6326-97A6-4088-9453-A1923F573B29}, 15` | `Boolean` | Live Bluetooth LE connection state (`True` / `False`) |
+
+Also detects other Bluetooth LE Logitech MX mice (`MX Master`, `MX Anywhere`, `MX Vertical`, `MX Ergo`) automatically.
+
+---
+
 ## Features
 
-- **Live numeric tray icon + gauge bar:** Renders the exact percentage (`100`, `78`, `35`, `15`, `--`) above a rounded color-coded battery pill directly at the system's native small-icon DPI (`24×24` at 150% DPI, `16×16` at 100%, etc.).
+- **Dual-bar live tray icon:** Displays the lower battery percentage of the two active devices above two stacked rounded pill bars (top bar = Meetion MT-MK12, bottom bar = MX Master 4), rendered crisply at native DPI (`24×24` at 150% DPI). Right-click lets you switch the tray icon between **Auto (lowest + dual bars)**, **Keyboard only**, or **Mouse only**.
 - **Color states:**
   - Emerald green (`>= 46%`)
   - Warm amber (`21%–45%`)
