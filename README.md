@@ -1,6 +1,6 @@
-# Meetion Keyboard Battery Tray
+# Meetion MT-MK12 Keyboard Battery Tray
 
-A lightweight (~28 KB) native Windows 11/10 system tray indicator that reads the live battery percentage of a **MEETION 2.4GHz wireless keyboard** directly over its USB dongle via raw HID — with zero background bloat, no Electron driver required, and automatic Windows 11 taskbar pinning.
+A lightweight (~28 KB) native Windows 11/10 system tray indicator that reads the live battery percentage of the **Meetion MT-MK12** 2.4GHz wireless mechanical keyboard directly over its USB dongle via raw HID — with zero background bloat, no Electron driver required, and automatic Windows 11 taskbar pinning.
 
 ![Tray icon states preview](assets/tray_preview.png)
 
@@ -14,9 +14,23 @@ The stock vendor software (`MEETION Driver`, an Electron wrapper around `iot_dri
 
 ## Keyboard Hardware Details
 
-All hardware identifiers below were captured directly from the physical keyboard and its 2.4GHz USB dongle on Windows 11.
+All hardware identifiers below were captured directly from a **Meetion MT-MK12** and its 2.4GHz USB dongle on Windows 11.
 
-### Identity & Chipset
+### Model & Physical Specs
+
+| Property | Specification |
+| --- | --- |
+| **Model** | **Meetion MT-MK12** (MK12) |
+| **Layout** | 65% compact mechanical keyboard (68 / 69 keys, full-key NKRO) |
+| **Connectivity** | Tri-Mode — 2.4GHz Wireless Dongle, Bluetooth 5.0, Detachable USB-C Wired |
+| **Battery Capacity** | **2000 mAh** rechargeable lithium battery |
+| **Battery Life** | Up to **300 hours** (RGB backlight off); ~10–20 hours (RGB on) |
+| **Charging Time** | ~**4 hours** via USB-C |
+| **Switches & Mount** | Full-key hot-swappable (3-pin / 5-pin), pre-lubed POM linear switches, top-mount with EVA sandwich foam |
+| **Backlight** | RGB (22 lighting modes) |
+| **Dimensions** | 320 × 116.5 × 40 mm |
+
+### USB Descriptors & Chipset
 
 | Property | 2.4GHz Wireless Dongle Mode | USB Wired Mode |
 | --- | --- | --- |
